@@ -78,17 +78,18 @@ describe("detectSilences", () => {
 
 describe("transcribe with transcription off", () => {
   it("returns no segments and one gap over the file, and cleans up its temp folder", async () => {
-    const prevTmp = process.env.TMPDIR;
+    const tempVariable = process.platform === "win32" ? "TEMP" : "TMPDIR";
+    const prevTmp = process.env[tempVariable];
     const scratch = tempDir();
-    process.env.TMPDIR = scratch;
+    process.env[tempVariable] = scratch;
     const stages: string[] = [];
     let r;
     try {
       expect(tmpdir()).toBe(scratch);
       r = await transcribe(video, { kind: "none" }, { onProgress: (p) => stages.push(p.stage) });
     } finally {
-      if (prevTmp === undefined) delete process.env.TMPDIR;
-      else process.env.TMPDIR = prevTmp;
+      if (prevTmp === undefined) delete process.env[tempVariable];
+      else process.env[tempVariable] = prevTmp;
     }
     expect(r.segments).toEqual([]);
     expect(r.engine).toBe("none");
