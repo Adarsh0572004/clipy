@@ -78,7 +78,13 @@ export interface ChunkPlan {
  */
 export function planChunks(silences: SilenceSpan[], totalSec: number, opts: ChunkPlanOptions): ChunkPlan[] {
   const { targetSec, overlapSec, maxSec } = opts;
-  if (!(totalSec > 0)) return [];
+  if (!Number.isFinite(totalSec) || totalSec <= 0) return [];
+  if (!Number.isFinite(targetSec) || targetSec <= 0 || !Number.isFinite(maxSec) || maxSec <= 0) {
+    throw new RangeError("chunk target and maximum must be finite positive durations");
+  }
+  if (!Number.isFinite(overlapSec) || overlapSec < 0 || !Number.isFinite(opts.minSec) || opts.minSec < 0) {
+    throw new RangeError("chunk overlap and minimum must be finite non-negative durations");
+  }
   if (totalSec <= maxSec) {
     return [{ index: 0, extractStartSec: 0, extractDurSec: totalSec, keepStartSec: -Infinity, keepEndSec: Infinity, hardCut: false }];
   }
@@ -86,14 +92,11 @@ export function planChunks(silences: SilenceSpan[], totalSec: number, opts: Chun
   const innerCore = maxSec - 2 * overlapSec;
   if (!(innerCore > 0)) throw new Error("chunk overlap leaves no room for audio");
 
-  const mids = silences
-    .filter((s) => s.endSec > s.startSec)
-    .map((s) => (s.startSec + s.endSec) / 2)
-    .filter((m) => m > 0 && m < totalSec)
-    .sort((a, b) => a - b);
+  const mids = silenceIntervals(silences, 0, totalSec).map((s) => s.startSec + (s.endSec - s.startSec) / 2);
 
   const cuts: Array<{ at: number; hard: boolean }> = [];
   let pos = 0;
+  let nextMid = 0;
   for (;;) {
     const remaining = totalSec - pos;
     if (pos > 0 && remaining + overlapSec <= maxSec) break; // the rest is the last piece
@@ -101,13 +104,18 @@ export function planChunks(silences: SilenceSpan[], totalSec: number, opts: Chun
     const minSec = Math.min(opts.minSec, coreLimit / 2);
     const lo = pos + minSec;
     const hi = pos + coreLimit;
-    const target = pos + Math.min(targetSec, coreLimit);
-    let best: number | null = null;
-    for (const m of mids) {
-      if (m < lo || m > hi) continue;
-      if (best === null || Math.abs(m - target) < Math.abs(best - target)) best = m;
+    const target = pos + Math.max(minSec, Math.min(targetSec, coreLimit));
+    // Cuts only move forward. Keep future pauses for the next piece and
+    // prefer the earlier pause when two midpoints are equally close.
+    while (nextMid < mids.length && (mids[nextMid] < lo || mids[nextMid] <= pos)) nextMid++;
+    while (nextMid + 1 < mids.length && mids[nextMid + 1] <= hi) {
+      if (Math.abs(mids[nextMid + 1] - target) >= Math.abs(mids[nextMid] - target)) break;
+      nextMid++;
     }
+    const best = nextMid < mids.length && mids[nextMid] <= hi ? mids[nextMid] : null;
+    if (best !== null) nextMid++;
     const at = best ?? target;
+    if (at <= pos) throw new RangeError("chunk duration is too small to advance the timeline");
     cuts.push({ at, hard: best === null });
     pos = at;
   }
@@ -131,26 +139,42 @@ export function planChunks(silences: SilenceSpan[], totalSec: number, opts: Chun
   return plan;
 }
 
+/** Clip pauses to the window and coalesce touching or overlapping intervals. */
+function silenceIntervals(silences: SilenceSpan[], startSec: number, endSec: number): SilenceSpan[] {
+  const spans: SilenceSpan[] = [];
+  let ordered = true;
+  for (const s of silences) {
+    if (!Number.isFinite(s.startSec) || !Number.isFinite(s.endSec)) continue;
+    const start = Math.max(startSec, s.startSec);
+    const end = Math.min(endSec, s.endSec);
+    if (end <= start) continue;
+    if (spans.length && spans[spans.length - 1].startSec > start) ordered = false;
+    spans.push({ startSec: start, endSec: end });
+  }
+  if (!ordered) spans.sort((a, b) => a.startSec - b.startSec);
+  const merged: SilenceSpan[] = [];
+  for (const span of spans) {
+    const last = merged[merged.length - 1];
+    if (last && span.startSec <= last.endSec) last.endSec = Math.max(last.endSec, span.endSec);
+    else merged.push(span);
+  }
+  return merged;
+}
+
 /** Seconds of [startSec, endSec) not covered by any silence. */
 export function speechSecIn(silences: SilenceSpan[], startSec: number, endSec: number): number {
-  let silent = 0;
-  for (const s of silences) {
-    const a = Math.max(startSec, s.startSec);
-    const b = Math.min(endSec, s.endSec);
-    if (b > a) silent += b - a;
-  }
+  const silent = silenceIntervals(silences, startSec, endSec).reduce((sum, s) => sum + (s.endSec - s.startSec), 0);
   return Math.max(0, endSec - startSec - silent);
 }
 
 /** Shrink [startSec, endSec) past silences touching either edge. */
 export function trimToSpeech(silences: SilenceSpan[], startSec: number, endSec: number): { startSec: number; endSec: number } {
-  let a = startSec;
-  let b = endSec;
-  for (const s of silences) {
-    if (s.startSec <= a && s.endSec > a) a = Math.min(s.endSec, b);
-    if (s.startSec < b && s.endSec >= b) b = Math.max(s.startSec, a);
-  }
-  return { startSec: a, endSec: b };
+  const spans = silenceIntervals(silences, startSec, endSec);
+  const first = spans[0];
+  const last = spans[spans.length - 1];
+  const start = first?.startSec === startSec ? first.endSec : startSec;
+  const end = last?.endSec === endSec ? last.startSec : endSec;
+  return { startSec: start, endSec: Math.max(start, end) };
 }
 
 /** Segments of one piece, in seconds relative to that piece's audio. */

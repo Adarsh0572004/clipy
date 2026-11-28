@@ -52,6 +52,41 @@ describe("parseSilencedetectOutput", () => {
 describe("planChunks", () => {
   const parakeet = LOCAL_CHUNKING["english-fast"];
 
+  it("returns no plan for a non-finite recording length", () => {
+    expect(planChunks([], Infinity, parakeet)).toEqual([]);
+  });
+
+  it.each([
+    { targetSec: 0 }, { targetSec: NaN }, { maxSec: Infinity },
+    { overlapSec: -1 }, { minSec: NaN },
+  ])("rejects invalid limits %j", (override) => {
+    expect(() => planChunks([], 400, { ...parakeet, ...override })).toThrow(RangeError);
+  });
+
+  it("honours the minimum on hard cuts even when the target is shorter", () => {
+    const opts = { targetSec: 1, minSec: 4, maxSec: 12, overlapSec: 0 };
+    const plan = planChunks([], 20, opts);
+    assertTiles(plan, 20, 12);
+    expect(plan[0].keepEndSec).toBe(4);
+  });
+
+  it("consumes a silence cut only once when the minimum is zero", () => {
+    const opts = { targetSec: 5, minSec: 0, maxSec: 8, overlapSec: 0 };
+    const plan = planChunks([{ startSec: 4, endSec: 6 }], 16, opts);
+    expect(plan.map((p) => p.extractDurSec)).toEqual([5, 5, 6]);
+  });
+
+  it("uses the midpoint of a continuous pause clipped to the recording", () => {
+    const opts = { targetSec: 4, minSec: 1, maxSec: 10, overlapSec: 0 };
+    const spans = [{ startSec: 3, endSec: 8 }, { startSec: -10, endSec: 5 }];
+    expect(planChunks(spans, 20, opts)[0].keepEndSec).toBe(4);
+  });
+
+  it("prefers the earlier of two equally close pauses", () => {
+    const spans = [{ startSec: 6, endSec: 8 }, { startSec: 2, endSec: 4 }];
+    expect(planChunks(spans, 22, { targetSec: 5, minSec: 1, maxSec: 10, overlapSec: 0 })[0].keepEndSec).toBe(3);
+  });
+
   it("keeps a recording that fits as one piece", () => {
     const plan = planChunks([], 170, parakeet);
     expect(plan).toEqual([{ index: 0, extractStartSec: 0, extractDurSec: 170, keepStartSec: -Infinity, keepEndSec: Infinity, hardCut: false }]);
@@ -109,12 +144,49 @@ describe("planChunks", () => {
       const total = 30 + rnd() * 4000;
       const silences: SilenceSpan[] = [];
       for (let t = rnd() * 50; t < total; t += 5 + rnd() * 300) silences.push({ startSec: t, endSec: t + 0.4 + rnd() * 3 });
-      for (const opts of Object.values(LOCAL_CHUNKING)) assertTiles(planChunks(silences, total, opts), total, opts.maxSec);
+      for (const opts of Object.values(LOCAL_CHUNKING)) {
+        const plan = planChunks(silences, total, opts);
+        assertTiles(plan, total, opts.maxSec);
+        // Exhaustive reference for the moving cursor on ordered, disjoint pauses.
+        for (const p of plan.slice(0, -1)) {
+          const start = Math.max(0, p.keepStartSec);
+          const limit = opts.maxSec - (p.index === 0 ? 1 : 2) * opts.overlapSec;
+          const target = start + Math.min(opts.targetSec, limit);
+          let closest = target;
+          let distance = Infinity;
+          for (const s of silences) {
+            const mid = (s.startSec + Math.min(total, s.endSec)) / 2;
+            if (mid < start + opts.minSec || mid > start + limit) continue;
+            if (Math.abs(mid - target) < distance) {
+              closest = mid;
+              distance = Math.abs(mid - target);
+            }
+          }
+          expect(p.keepEndSec).toBeCloseTo(closest, 8);
+        }
+      }
     }
   });
 });
 
 describe("speechSecIn and trimToSpeech", () => {
+  it("counts overlapping, nested and duplicate pauses once", () => {
+    const spans = [{ startSec: 3, endSec: 7 }, { startSec: 4, endSec: 5 }, { startSec: 1, endSec: 4 }];
+    expect(speechSecIn([...spans, spans[0]], 0, 10)).toBe(4);
+  });
+
+  it("trims chains of touching pauses at either edge independent of input order", () => {
+    const spans = [{ startSec: 1, endSec: 2 }, { startSec: 0, endSec: 1 },
+      { startSec: 8, endSec: 9 }, { startSec: 9, endSec: 10 }];
+    expect(trimToSpeech(spans, 0, 10)).toEqual({ startSec: 2, endSec: 8 });
+    expect(trimToSpeech(spans.toReversed(), 0, 10)).toEqual({ startSec: 2, endSec: 8 });
+  });
+
+  it("ignores non-finite spans and returns an empty range for an all-silent window", () => {
+    const corrupt = [{ startSec: -Infinity, endSec: Infinity }];
+    expect(speechSecIn(corrupt, 2, 5)).toBe(3);
+    expect(trimToSpeech([{ startSec: 0, endSec: 10 }], 2, 5)).toEqual({ startSec: 5, endSec: 5 });
+  });
   const silences = [
     { startSec: 0, endSec: 2 },
     { startSec: 5, endSec: 6 },
